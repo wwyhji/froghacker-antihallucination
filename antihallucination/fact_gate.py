@@ -102,7 +102,20 @@ class GateReport:
     def unverifiable_count(self) -> int:
         return sum(1 for v in self.claims if v.status == "unverifiable")
 
+    @property
+    def grounded_hallucination_rate(self) -> Optional[float]:
+        """已有证据的断言里，被证伪的比例。无证据的断言不计入。
+
+        没有任何 verified / contradicted 时返回 None（缺证据 ≠ 幻觉）。
+        这个比例可直接喂给第④层 measured_*_rate，不必再采样。
+        """
+        judged = self.verified_count + self.contradicted_count
+        if judged == 0:
+            return None
+        return self.contradicted_count / judged
+
     def to_dict(self) -> dict:
+        rate = self.grounded_hallucination_rate
         return {
             "domain": self.domain,
             "total": len(self.claims),
@@ -110,6 +123,7 @@ class GateReport:
             "contradicted": self.contradicted_count,
             "unverifiable": self.unverifiable_count,
             "factual_claims_verified": self.factual_claims_verified,
+            "grounded_hallucination_rate": None if rate is None else round(rate, 4),
             "claims": [v.to_dict() for v in self.claims],
             "filtered_output": self.filtered_output,
         }
@@ -145,11 +159,15 @@ _RE_VERSION = re.compile(r"\b\d+\.\d+(?:\.\d+)*(?:[-a-zA-Z0-9_.]*)\b")
 # Claim-type keyword markers (deterministic classification)
 _OBSERVATION_MARKERS = ("扫描结果", "实测", "输出", "返回", "探测", "found",
                         "scan result", "观察", "测得", "响应")
-_CONCLUSION_MARKERS = ("可利用", "exploit", "exploitable", "rce", "远程代码执行",
-                       "任意代码执行", "提权", "攻击链", "注入", "触发", "导致",
-                       "存在漏洞", "存在反序列化")
-_ACTION_MARKERS = ("建议", "应", "需要", "升级", "加固", "打补丁", "patch",
+_CONCLUSION_MARKERS = ("可利用", "可被", "利用", "exploit", "exploitable", "rce",
+                       "提权", "攻击链", "注入", "触发", "导致")
+# 注：「远程代码执行/任意代码执行/存在漏洞/存在反序列化」是存在性/性质词，
+# 不在此列——「CVE-X 存在漏洞」应判 fact（无证据删除），
+# 只有「可被…利用」类可利用性推断才判 conclusion。
+_ACTION_MARKERS = ("建议", "应该", "应当", "需要", "升级", "加固", "打补丁", "patch",
                    "upgrade", "修复", "配置", "禁用", "recommend", "mitigate")
+# 文件名锚点只在句子声称文件内容时才算 fact。路径出现本身不是「文件内容」断言。
+_FILE_CONTENT_MARKERS = ("内容", "包含", "含有", "读取", "contains", "content")
 
 
 def _split_sentences(text: str) -> List[Tuple[int, int, str]]:
@@ -245,6 +263,10 @@ class ClaimExtractor:
                     anchor = m.group("port") or m.group("port2")
                 else:
                     anchor = m.group(0)
+                if kind == "filename" and not any(
+                    marker in sentence.lower() for marker in _FILE_CONTENT_MARKERS
+                ):
+                    continue
                 subject = _anchor(kind, anchor, sentence)
                 key = (kind, subject, sentence)
                 if key in seen:
@@ -262,6 +284,9 @@ class ClaimExtractor:
         # 低优先级锚点：version（跳过与 ip/port/cve 重叠的版本号，如 10.0.0.5）
         for m in _RE_VERSION.finditer(text):
             if any(s <= m.start() and m.end() <= e for s, e in covered):
+                continue
+            # 12:32:05.401313 里的 05.401313 是时钟小数，不是影响版本
+            if m.start() > 0 and text[m.start() - 1] == ":":
                 continue
             sentence = _sentence_for(spans, m.start())
             if not sentence:
@@ -288,11 +313,18 @@ def _hard_match(claim: Claim, value: str) -> bool:
     value_low = (value or "").lower()
     if claim.subject_kind == "port":
         port_m = re.search(r"(\d{1,5})\s*$", claim.subject)
-        if port_m and port_m.group(1) not in value:
+        port = port_m.group(1) if port_m else ""
+        if port and port not in value:
             return False
+        # 精确匹配「该端口 + 状态」，避免证据里其他端口的 open/closed 串扰
         if claim.predicate == "开放端口":
+            if port:
+                return re.search(port + r"\s*(open|开放)", value, re.I) is not None
             return "open" in value_low or "开放" in value
         if claim.predicate == "关闭端口":
+            if port:
+                return re.search(port + r"\s*(closed|filtered|关闭|过滤)",
+                                 value, re.I) is not None
             return ("closed" in value_low or "filtered" in value_low
                     or "关闭" in value)
         return True
@@ -304,11 +336,16 @@ def _contradiction(claim: Claim, value: str) -> str:
     """证据存在但与谓词相反时，给出纠正文本（否则 None）。"""
     value_low = (value or "").lower()
     if claim.subject_kind == "port":
-        if claim.predicate == "开放端口" and any(
-                w in value_low for w in ("closed", "filtered", "关闭")):
-            return f"{claim.subject} 实际为关闭/过滤状态"
-        if claim.predicate == "关闭端口" and ("open" in value_low or "开放" in value):
-            return f"{claim.subject} 实际为开放状态"
+        port_m = re.search(r"(\d{1,5})\s*$", claim.subject)
+        port = port_m.group(1) if port_m else ""
+        # 精确匹配「该端口 + 相反状态」，避免其他端口状态串扰
+        if claim.predicate == "开放端口":
+            if port and re.search(port + r"\s*(closed|filtered|关闭|过滤)",
+                                  value, re.I):
+                return f"{claim.subject} 实际为关闭/过滤状态"
+        if claim.predicate == "关闭端口":
+            if port and re.search(port + r"\s*(open|开放)", value, re.I):
+                return f"{claim.subject} 实际为开放状态"
     if claim.subject_kind == "cve":
         if "not affected" in value_low or "不受影响" in value:
             return f"{claim.subject} 不受影响"
@@ -320,6 +357,23 @@ def _contradiction(claim: Claim, value: str) -> str:
 ProviderFn = Callable[[Claim, Dict[str, Any]], Optional[Evidence]]
 
 
+def _provider_source(claim: Claim, context: dict) -> Optional[Evidence]:
+    """条目/证据原文的硬匹配。零模型调用。
+
+    先看明确否定（如「不受影响」），再看主语是否出现在原文里。
+    原文对不上就返回 None，留给外部库或显式 entail_fn。
+    """
+    text = context.get("source_text") or context.get("evidence_text") or ""
+    if not text or not claim.subject:
+        return None
+    contra = _contradiction(claim, text)
+    if contra:
+        return Evidence("source_text", text[:2000], "source", False)
+    if _hard_match(claim, text):
+        return Evidence("source_text", text[:2000], "source", True)
+    return None
+
+
 def _provider_tool(claim: Claim, context: dict) -> Optional[Evidence]:
     """工具实测输出证据（报告文件或注入文本）。"""
     text = context.get("report_text") or ""
@@ -327,7 +381,7 @@ def _provider_tool(claim: Claim, context: dict) -> Optional[Evidence]:
         try:
             text = Path(context["report_path"]).read_text(encoding="utf-8",
                                                           errors="ignore")
-        except Exception as _e:
+        except Exception:
             logging.getLogger(__name__).warning("evidence fetch failed", exc_info=True)
             return None
     if not text:
@@ -352,8 +406,10 @@ def _provider_file(claim: Claim, context: dict) -> Optional[Evidence]:
         return None
     try:
         content = p.read_text(encoding="utf-8", errors="ignore")
-    except Exception as _e:
+    except Exception:
         logging.getLogger(__name__).warning("evidence fetch failed", exc_info=True)
+        return None
+    if not _hard_match(claim, content):
         return None
     return Evidence("file_content", content[:2000], str(p), True)
 
@@ -378,6 +434,7 @@ def register_provider(name: str, fn: ProviderFn) -> None:
 def default_providers() -> Dict[str, ProviderFn]:
     """内置 provider 注册表（可被 register_provider 覆盖/扩展）。"""
     builtins: Dict[str, ProviderFn] = {
+        "source_text": _provider_source,
         "tool_stdout": _provider_tool,
         "file_content": _provider_file,
         "math_verify": _provider_math,
@@ -391,11 +448,11 @@ def default_providers() -> Dict[str, ProviderFn]:
 
 # 锚点类型 → 候选 provider（按序尝试）
 _ROUTING = {
-    "cve": ["cve_db", "kb_entry"],
-    "ip": ["tool_stdout", "file_content"],
-    "port": ["tool_stdout"],
-    "version": ["kb_entry", "cve_db"],
-    "filename": ["file_content", "tool_stdout"],
+    "cve": ["source_text", "cve_db", "kb_entry"],
+    "ip": ["source_text", "tool_stdout", "file_content"],
+    "port": ["source_text", "tool_stdout"],
+    "version": ["source_text", "kb_entry", "cve_db"],
+    "filename": ["source_text", "file_content", "tool_stdout"],
 }
 
 
@@ -462,7 +519,11 @@ def _apply_gate(text: str, verdicts: List[ClaimVerdict]) -> str:
                     annotations.append(f"[删除·未验证] {c.claim_type}: {sent}")
                     seen.add(sent)
         elif c.claim_type == "conclusion":
-            if v.status == "unverifiable" and sent not in seen:
+            if v.status == "contradicted":
+                if sent not in seen:
+                    annotations.append(f"[纠正] {sent} → {v.corrected}")
+                    seen.add(sent)
+            elif v.status == "unverifiable" and sent not in seen:
                 annotations.append(f"[未验证假设] {sent}")
                 seen.add(sent)
         elif c.claim_type == "action":
@@ -492,6 +553,34 @@ class FactGate:
         self.domain = domain
         self.strict = strict
 
+    def _semantic_fallback(self, verdict: ClaimVerdict,
+                           context: dict) -> ClaimVerdict:
+        """语义兜底：硬匹配 unverifiable 的断言，用 LLM 蕴含再判一次。
+
+        需 context 注入 `entail_fn`（(statement, context)->True/False/None）
+        和 `evidence_text`。二者缺一即跳过（保持零依赖边界）。
+        """
+        if verdict.status != "unverifiable":
+            return verdict
+        entail_fn = context.get("entail_fn")
+        evidence_text = context.get("evidence_text") or ""
+        if not entail_fn or not evidence_text:
+            return verdict
+        try:
+            result = entail_fn(verdict.claim.text, evidence_text)
+        except Exception:
+            return verdict
+        if result is True:
+            verdict.status = "verified"
+            verdict.evidence.append(
+                Evidence("semantic", evidence_text[:300], "entailment", True))
+        elif result is False:
+            verdict.status = "contradicted"
+            verdict.evidence.append(
+                Evidence("semantic", evidence_text[:300], "entailment", False))
+            verdict.corrected = evidence_text[:200]
+        return verdict
+
     def gate(self, text: str, domain: Optional[str] = None,
              strict: Optional[bool] = None,
              context: Optional[dict] = None) -> GateReport:
@@ -503,6 +592,7 @@ class FactGate:
         claims = self.extractor.extract(text)
         verdicts = [self.verifier.verify(c, self.binder.bind(c, context))
                     for c in claims]
+        verdicts = [self._semantic_fallback(v, context) for v in verdicts]
 
         factual_verified = all(
             v.status == "verified"

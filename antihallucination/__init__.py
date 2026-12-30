@@ -4,6 +4,9 @@
 ② 判别式代数 — 纯算法验证 (inputs, output) → bool
 ③ 信息守恒 — 产物信息量 ≤ 源信息量 (化学反应安全阀)
 ④ 双向乘积衰减 — P(假汇合) = P(A 幻觉) × P(B 兼容幻觉)
+⑤ 事实断言裁决 — FactGate 原子断言 → 证据绑定 → 确定性裁决（fact_gate.py）
+⑥ 采样一致性估计 — SelfCheckGPT 采样 N 次 → 断言跨样本一致性 → 实测幻觉率
+                    （selfcheck.py，可喂给④层替换拍的启发式概率）
 
 核心公式:
     P(系统输出错误) ≤ min(
@@ -38,6 +41,14 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from .fact_gate import (  # 第⑤层：事实断言裁决
     Claim, ClaimExtractor, ClaimVerdict, Evidence, EvidenceBinder,
     FactGate, FactVerifier, GateReport, default_providers, register_provider,
+)
+from .selfcheck import (  # 第⑥层：采样一致性幻觉估计
+    SelfCheckGPT, SelfCheckResult, SampleClaims,
+    make_entail_fn, selfcheck_hallucination_rate, sample_and_estimate,
+)
+from .truth_fixed_point import (  # 真值自指：最小不动点
+    MetaClaim, MetaVerdict, TruthFixedPoint,
+    extract_meta_claims, settle, truth_fixed_point,
 )
 
 
@@ -449,7 +460,9 @@ def check_information_conservation(output_value: Any,
 def check_bidirectional_convergence(output: Any,
                                      backward_goals: Optional[List[str]] = None,
                                      forward_givens: Optional[List[str]] = None,
-                                     threshold: float = 0.1) -> LayerResult:
+                                     threshold: float = 0.1,
+                                     measured_backward_rate: Optional[float] = None,
+                                     measured_forward_rate: Optional[float] = None) -> LayerResult:
     """第④层：双向乘积衰减 — P(假汇合) = P(A 幻觉) × P(B 兼容幻觉)。
 
     两个不可靠 LLM 的交叉验证将不可靠性指数级降低。
@@ -459,6 +472,9 @@ def check_bidirectional_convergence(output: Any,
         backward_goals: 向后目标列表
         forward_givens: 向前已知条件列表
         threshold: 可接受的风险阈值
+        measured_backward_rate: 实测的 backward 幻觉率（如 SelfCheckGPT 产出），
+            提供时替换启发式估计
+        measured_forward_rate: 实测的 forward 幻觉率
 
     Returns:
         验证结果
@@ -473,15 +489,19 @@ def check_bidirectional_convergence(output: Any,
             layer=4,
         )
 
-    # 估计 backward 幻觉率（基于目标复杂度）
+    # backward 幻觉率：优先用实测率，否则启发式（基于目标复杂度）
     b_hallucination_rate = 0.0
-    if backward_goals:
+    if measured_backward_rate is not None:
+        b_hallucination_rate = min(1.0, max(0.0, measured_backward_rate))
+    elif backward_goals:
         total_complexity = sum(len(g.split()) for g in backward_goals)
         b_hallucination_rate = min(0.5, total_complexity / 100)
 
-    # 估计 forward 幻觉率
+    # forward 幻觉率：优先用实测率，否则启发式
     f_hallucination_rate = 0.0
-    if forward_givens:
+    if measured_forward_rate is not None:
+        f_hallucination_rate = min(1.0, max(0.0, measured_forward_rate))
+    elif forward_givens:
         f_hallucination_rate = min(0.4, len(forward_givens) / 20)
 
     # 乘积衰减 — 核心公式
@@ -570,7 +590,9 @@ class HallucinationGuard:
                  operation: str = "",
                  input_values: Optional[List[Any]] = None,
                  backward_goals: Optional[List[str]] = None,
-                 forward_givens: Optional[List[str]] = None) -> GuardVerdict:
+                 forward_givens: Optional[List[str]] = None,
+                 measured_backward_rate: Optional[float] = None,
+                 measured_forward_rate: Optional[float] = None) -> GuardVerdict:
         """对输出运行全部四层抗幻觉检查。
 
         Args:
@@ -581,6 +603,8 @@ class HallucinationGuard:
             input_values: 输入值列表（信息守恒用）
             backward_goals: 向后目标列表（双向乘积衰减用）
             forward_givens: 向前已知条件列表（双向乘积衰减用）
+            measured_backward_rate: 实测 backward 幻觉率（SelfCheckGPT 产出）
+            measured_forward_rate: 实测 forward 幻觉率
 
         Returns:
             验证结果
@@ -626,6 +650,8 @@ class HallucinationGuard:
                 backward_goals=backward_goals,
                 forward_givens=forward_givens,
                 threshold=self.config.convergence_threshold,
+                measured_backward_rate=measured_backward_rate,
+                measured_forward_rate=measured_forward_rate,
             )
             layers.append(l4)
             total_risk += l4.risk
@@ -767,4 +793,4 @@ if __name__ == "__main__":
     main()
 
 
-__all__ = ['EntropyMeter', 'GuardConfig', 'GuardVerdict', 'HallucinationGuard', 'LayerResult', 'RiskLevel', 'Signature', 'SignatureCompressor', 'check_bidirectional_convergence', 'check_discriminant', 'check_generator_constraint', 'check_information_conservation', 'register_discriminant', 'Claim', 'ClaimExtractor', 'ClaimVerdict', 'Evidence', 'EvidenceBinder', 'FactGate', 'FactVerifier', 'GateReport', 'default_providers', 'register_provider']
+__all__ = ['EntropyMeter', 'GuardConfig', 'GuardVerdict', 'HallucinationGuard', 'LayerResult', 'RiskLevel', 'Signature', 'SignatureCompressor', 'check_bidirectional_convergence', 'check_discriminant', 'check_generator_constraint', 'check_information_conservation', 'register_discriminant', 'Claim', 'ClaimExtractor', 'ClaimVerdict', 'Evidence', 'EvidenceBinder', 'FactGate', 'FactVerifier', 'GateReport', 'default_providers', 'register_provider', 'SelfCheckGPT', 'SelfCheckResult', 'SampleClaims', 'make_entail_fn', 'selfcheck_hallucination_rate', 'sample_and_estimate', 'MetaClaim', 'MetaVerdict', 'TruthFixedPoint', 'extract_meta_claims', 'settle', 'truth_fixed_point']

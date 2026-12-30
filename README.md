@@ -22,6 +22,8 @@
 |------|------|
 | 四层体系（`__init__.py`） | ①生成式约束 ②判别式代数 ③信息守恒 ④双向乘积衰减，逐层收缩系统错误概率 |
 | FactGate（`fact_gate.py`） | 第⑤层：LLM 输出拆原子断言 → 绑外部证据 → 确定性裁决 → 分级门控 |
+| SelfCheckGPT（`selfcheck.py`） | 第⑥层：采样 N 次 → 断言跨样本一致性 → 实测幻觉率（可喂给第④层替换启发式概率） |
+| TruthFixedPoint（`truth_fixed_point.py`） | 真值自指：克里普克最小不动点，元层真值句只引用已裁决对象层 |
 
 核心公式：
 
@@ -115,8 +117,10 @@ froghacker-antihallucination/
 ├── MANIFEST.md           文件清单与剥离说明
 ├── pyproject.toml        打包配置
 └── antihallucination/
-    ├── __init__.py       四层抗幻觉体系
-    └── fact_gate.py      FactGate 事实断言裁决
+    ├── __init__.py           四层抗幻觉体系
+    ├── fact_gate.py          FactGate 事实断言裁决（第⑤层）
+    ├── selfcheck.py          SelfCheckGPT 采样一致性幻觉估计（第⑥层）
+    └── truth_fixed_point.py  真值自指：克里普克最小不动点
 ```
 
 ## 🛡️ 专利保护与开源边界
