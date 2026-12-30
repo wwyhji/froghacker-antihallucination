@@ -2,15 +2,41 @@
 
 <div align="center">
 
-**算法抗幻觉（开源版）** — 四层确定性验证 · FactGate 事实断言裁决
+**算法抗幻觉（开源版）** — 六层确定性验证 · FactGate 事实断言裁决 · SelfCheckGPT 采样一致性
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](./pyproject.toml)
 [![零依赖](https://img.shields.io/badge/依赖-纯标准库-important.svg)]()
+[![Release](https://img.shields.io/badge/release-v0.2.0-blue.svg)](https://github.com/wwyhji/froghacker-antihallucination/releases)
 
 响应时代号召，开源蛙客网络安全分析自动化平台的**算法抗幻觉模块**。
 
 </div>
+
+## English
+
+**Algorithmic anti-hallucination for LLM outputs — deterministic, zero-dependency Python.**
+
+No second LLM is called to check the first. Structural and algorithmic layers shrink the probability that a factual-looking claim is wrong:
+
+| Layer | File | What it does |
+|-------|------|--------------|
+| ① Generative constraints | `__init__.py` | Structured templates shrink the LLM output space |
+| ② Discriminant algebra | `__init__.py` | Pure algorithm verification `(inputs, output) -> bool` |
+| ③ Information conservation | `__init__.py` | Output information ≤ source information |
+| ④ Bidirectional product decay | `__init__.py` | P(false convergence) = P(A wrong) × P(B compatibly wrong) |
+| ⑤ FactGate | `fact_gate.py` | Split output into atomic claims → bind external evidence → deterministic verdict (verified / contradicted / unverifiable) → graded gating |
+| ⑥ SelfCheckGPT | `selfcheck.py` | Sample N times → per-claim cross-sample support → measured hallucination rate, fed back into layer ④ |
+
+Plus `truth_fixed_point.py`: a Kripke least-fixed-point for meta-level truth statements (only grounded object-level verdicts can support meta claims; self-reference stays unverifiable).
+
+```bash
+git clone https://github.com/wwyhji/froghacker-antihallucination.git
+cd froghacker-antihallucination
+python -c "import antihallucination as a; print(a.SelfCheckGPT().evaluate(['漏洞 CVE-2021-44228 影响 Log4j 2.x', 'CVE-2021-44228 是 Log4Shell 漏洞']).summary())"
+```
+
+Apache-2.0. Patent-pending mathematical engines are intentionally out of scope (see [NOTICE](./NOTICE)).
 
 ## 这是什么
 
